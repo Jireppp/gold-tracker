@@ -57,13 +57,8 @@ class GoldPriceScraper:
         self.timeout_ms: int = int(os.getenv("SCRAPER_TIMEOUT_MS", "30000"))
 
     async def _create_context(self, browser: Browser) -> BrowserContext:
-        """Creates a browser context with realistic desktop fingerprinting."""
+        """Creates a browser context matching the installed Chromium version."""
         context = await browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
             locale="id-ID",
             timezone_id="Asia/Jakarta",
             viewport={"width": 1280, "height": 800},
@@ -81,7 +76,7 @@ class GoldPriceScraper:
         """
         Scrapes gold prices from PT ANTAM Tbk (Logam Mulia).
         Extracts 1 gr base price and tax price from the official price page.
-        Gracefully handles buyback endpoint access.
+        Gracefully handles buyback endpoint access and logs warnings on errors.
         """
         logger.info(f"Navigating to Logam Mulia (ANTAM): {self.logam_mulia_url}")
         response = await page.goto(
@@ -94,17 +89,22 @@ class GoldPriceScraper:
                 f"Failed to load Logam Mulia page, HTTP status: {response.status if response else 'No response'}"
             )
 
-        # Allow dynamic table hydration
-        await page.wait_for_timeout(2000)
+        # Explicitly wait for the pricing table to render
+        await page.wait_for_selector("table", timeout=self.timeout_ms)
 
-        # Extract 1 gr price row from the main pricing table
+        # Extract 1 gr price row from the main pricing table (normalized whitespace)
         table_data = await page.evaluate('''() => {
+            const norm = (s) => (s || '').replace(/[\\s\\u00a0]+/g, ' ').trim().toLowerCase();
+            const isOneGram = (s) => {
+                const t = norm(s);
+                return t === '1 gr' || t === '1gr' || t === '1 gram' || t === '1gram';
+            };
             const tables = document.querySelectorAll('table');
             for (const table of tables) {
                 const rows = table.querySelectorAll('tr');
                 for (const row of rows) {
-                    const cells = Array.from(row.querySelectorAll('td, th')).map(c => c.innerText.trim());
-                    if (cells.length >= 2 && cells[0].toLowerCase() === '1 gr') {
+                    const cells = Array.from(row.querySelectorAll('td, th')).map(c => (c.innerText || '').trim());
+                    if (cells.length >= 2 && isOneGram(cells[0])) {
                         return {
                             weight: cells[0],
                             base_price: cells[1],
@@ -136,7 +136,7 @@ class GoldPriceScraper:
                 wait_until="domcontentloaded"
             )
             if sell_resp and sell_resp.status == 403:
-                sell_error = "Cloudflare bot protection active on /sell/gold (HTTP 403)"
+                sell_error = "WAF/bot protection active on /sell/gold (HTTP 403)"
             elif sell_resp and sell_resp.status < 400:
                 bb_text = await page.evaluate('''() => {
                     const el = document.querySelector('.price, .buyback-price, .total-price');
@@ -150,6 +150,9 @@ class GoldPriceScraper:
                 sell_error = f"Sell page returned HTTP {sell_resp.status if sell_resp else 'N/A'}"
         except Exception as e:
             sell_error = f"Buyback endpoint access error: {str(e)}"
+
+        if not sell_price and sell_error:
+            logger.warning(f"[Logam Mulia (ANTAM)] Buyback unavailable: {sell_error}")
 
         return {
             "source": "Logam Mulia (ANTAM)",
@@ -209,10 +212,10 @@ class GoldPriceScraper:
             "sell_price": ubs_data["sell_price"]
         }
 
-    async def scrape_galeri24(self, page: Page) -> Dict[str, Any]:
+    async def _scrape_galeri24_vendors(self, page: Page) -> Dict[str, Optional[Dict[str, str]]]:
         """
-        Scrapes gold prices from Galeri 24 (PT Pegadaian Galeri Dua Empat).
-        Extracts 1 gr buy price (Harga Jual Galeri 24) and sell price (Harga Buyback).
+        Loads Galeri 24 once and extracts 1 gr buy/sell prices for both
+        'Harga GALERI 24' and 'Harga ANTAM' (used as fallback if Logam Mulia fails).
         """
         logger.info(f"Navigating to Galeri 24: {self.galeri24_url}")
         response = await page.goto(
@@ -225,34 +228,53 @@ class GoldPriceScraper:
                 f"Failed to load Galeri 24 page, HTTP status: {response.status if response else 'No response'}"
             )
 
-        # Wait for dynamic table hydration
-        await page.wait_for_timeout(3000)
+        # Wait explicitly for vendor pricing block hydration
+        await page.wait_for_selector("text=Harga GALERI 24", timeout=self.timeout_ms)
 
-        # Parse vendor Galeri 24 card
-        g24_data = await page.evaluate('''() => {
-            // Find container block for 'Harga GALERI 24'
-            const blocks = Array.from(document.querySelectorAll('div')).filter(el => {
-                const text = el.innerText || '';
-                return text.includes('Harga GALERI 24') && text.includes('Harga Jual') && text.includes('Harga Buyback');
-            });
+        return await page.evaluate('''() => {
+            function extractVendor(vendorTitle) {
+                const target = vendorTitle.toUpperCase();
+                const headings = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,div,p,span')).filter(el => {
+                    const t = (el.innerText || '').replace(/[\\s\\u00a0]+/g, ' ').trim().toUpperCase();
+                    return t === target && el.children.length === 0;
+                });
 
-            for (const block of blocks) {
-                const rows = Array.from(block.querySelectorAll('div, tr')).map(r => r.innerText.trim());
-                for (const row of rows) {
-                    const parts = row.split(/\\s+/);
-                    // Match line format: '1 Rp2.573.000 Rp2.434.000'
-                    if (parts[0] === '1' && parts.length >= 3 && parts[1].startsWith('Rp') && parts[2].startsWith('Rp')) {
-                        return {
-                            vendor: 'GALERI 24',
-                            weight: '1 gr',
-                            buy_price: parts[1],
-                            sell_price: parts[2]
-                        };
+                for (const h of headings) {
+                    let container = h.parentElement;
+                    for (let i = 0; i < 4 && container; i++) {
+                        const txt = container.innerText || '';
+                        if (txt.includes('Harga Jual') && txt.includes('Harga Buyback')) {
+                            const rows = Array.from(container.querySelectorAll('div, tr'))
+                                .map(r => (r.innerText || '').trim().split(/\\s+/));
+                            for (const parts of rows) {
+                                if (parts[0] === '1' && parts.length >= 3 && parts[1].startsWith('Rp') && parts[2].startsWith('Rp')) {
+                                    return {
+                                        weight: '1 gr',
+                                        buy_price: parts[1],
+                                        sell_price: parts[2]
+                                    };
+                                }
+                            }
+                        }
+                        container = container.parentElement;
                     }
                 }
+                return null;
             }
-            return null;
+
+            return {
+                galeri24: extractVendor('Harga GALERI 24'),
+                antam: extractVendor('Harga ANTAM')
+            };
         }''')
+
+    async def scrape_galeri24(self, page: Page) -> Dict[str, Any]:
+        """
+        Scrapes gold prices from Galeri 24 (PT Pegadaian Galeri Dua Empat).
+        Extracts 1 gr buy price (Harga Jual Galeri 24) and sell price (Harga Buyback).
+        """
+        vendors = await self._scrape_galeri24_vendors(page)
+        g24_data = vendors.get("galeri24")
 
         if not g24_data:
             raise ValueError(
@@ -266,6 +288,47 @@ class GoldPriceScraper:
             "buy_price": g24_data["buy_price"],
             "sell_price": g24_data["sell_price"]
         }
+
+    async def _safe_scrape_galeri24_bundle(
+        self,
+        context: BrowserContext
+    ) -> Dict[str, Any]:
+        """
+        Scrapes Galeri 24 along with its ANTAM table fallback inside a dedicated tab
+        with strict error boundary isolation.
+        """
+        page = await context.new_page()
+        try:
+            vendors = await self._scrape_galeri24_vendors(page)
+            g24_data = vendors.get("galeri24")
+            if not g24_data:
+                raise ValueError(
+                    "Could not find '1 gr' price row in Galeri 24 vendor table. DOM structure may have changed."
+                )
+            return {
+                "galeri24": {
+                    "source": "Galeri 24",
+                    "status": "success",
+                    "weight": g24_data["weight"],
+                    "buy_price": g24_data["buy_price"],
+                    "sell_price": g24_data["sell_price"]
+                },
+                "antam_fallback": vendors.get("antam")
+            }
+        except Exception as exc:
+            logger.error(f"[Galeri 24] Scraping failed: {exc}", exc_info=False)
+            return {
+                "galeri24": {
+                    "source": "Galeri 24",
+                    "status": "error",
+                    "error": f"Scraping failed: {str(exc)}",
+                    "buy_price": None,
+                    "sell_price": None
+                },
+                "antam_fallback": None
+            }
+        finally:
+            await page.close()
 
     async def _safe_scrape_source(
         self,
@@ -320,9 +383,29 @@ class GoldPriceScraper:
                 # Execute all three scrapers concurrently with isolated error boundaries
                 lm_task = self._safe_scrape_source("Logam Mulia (ANTAM)", self.scrape_logam_mulia, context)
                 ubs_task = self._safe_scrape_source("UBS Gold", self.scrape_ubs_gold, context)
-                g24_task = self._safe_scrape_source("Galeri 24", self.scrape_galeri24, context)
+                g24_bundle_task = self._safe_scrape_galeri24_bundle(context)
 
-                lm_res, ubs_res, g24_res = await asyncio.gather(lm_task, ubs_task, g24_task)
+                lm_res, ubs_res, g24_bundle = await asyncio.gather(lm_task, ubs_task, g24_bundle_task)
+                g24_res = g24_bundle["galeri24"]
+                antam_fallback = g24_bundle.get("antam_fallback")
+
+                # Automatically fall back to Galeri 24's ANTAM table if Logam Mulia fails
+                if lm_res.get("status") != "success" and antam_fallback:
+                    logger.warning(
+                        "[Logam Mulia (ANTAM)] Primary source unavailable; "
+                        "falling back to 'Harga ANTAM' from Galeri 24."
+                    )
+                    lm_res = {
+                        "source": "Logam Mulia (ANTAM) via Galeri 24",
+                        "status": "success",
+                        "weight": antam_fallback["weight"],
+                        "buy_price": antam_fallback["buy_price"],
+                        "buy_price_tax": None,
+                        "sell_price": antam_fallback["sell_price"],
+                        "sell_price_note": None,
+                        "fallback_used": True,
+                        "fallback_reason": lm_res.get("error"),
+                    }
 
                 results["data"]["logam_mulia"] = lm_res
                 results["data"]["ubs_gold"] = ubs_res

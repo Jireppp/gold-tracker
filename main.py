@@ -206,6 +206,7 @@ def format_telegram_report(
         return f"<code>{val}</code>" if val else "<i>Tidak tersedia</i>"
 
     # Logam Mulia details
+    lm_label = "<b>1. ANTAM <i>(via Galeri 24)</i></b>" if lm.get("fallback_used") else "<b>1. ANTAM</b>"
     lm_buy = price_val(lm.get("buy_price"))
     lm_tax = f" (+PPh: <code>{lm.get('buy_price_tax')}</code>)" if lm.get("buy_price_tax") else ""
     lm_sell = price_val(lm.get("sell_price")) if lm.get("sell_price") else "<i>Dalam konfirmasi butik</i>"
@@ -233,7 +234,7 @@ def format_telegram_report(
         f"• USD/IDR : <code>{usd_idr}</code>",
         "",
         "💰 <b>LOCAL PRICE (1 GR)</b>",
-        "<b>1. ANTAM</b>",
+        lm_label,
         f"B: {lm_buy}{lm_tax} | S: {lm_sell}",
         "<b>2. UBS Gold</b>",
         f"B: {ubs_buy} | S: {ubs_sell}",
